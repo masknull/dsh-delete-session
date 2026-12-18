@@ -260,6 +260,30 @@ export async function deleteSessionSafely(deps, { sessionRoot, sessionId }) {
   }
 }
 
+const isOwnedError = error => error?.name === 'SessionAlreadyOwnedError'
+const isFallbackDeletableError = error => (
+  error?.name === 'SessionFormatUnsupportedError'
+  || error?.name === 'SessionPersistenceCorruptionError'
+  || error?.name === 'JsonlGenerationUnsupportedMigrationError'
+  || error?.name === 'JsonlGenerationTargetConflictError'
+)
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+async function openWriteWithRetry(deps, sessionId) {
+  const delays = [50, 150, 300]
+  for (let i = 0; ; i += 1) {
+    try {
+      return await deps.sessionPersistence.open(sessionId, 'write')
+    } catch (error) {
+      if (!isOwnedError(error) || i >= delays.length) throw error
+      if (deps.sessions.get(sessionId) !== undefined || deps.agents.get(sessionId) !== undefined) {
+        throw error
+      }
+      await wait(delays[i])
+    }
+  }
+}
+
 async function deleteReservedSession(deps, { sessionRoot, sessionId }, ownership) {
   const { usesHandles } = ownership
   const storedHeaders = async () => (await deps.sessionPersistence.list()).map(item => usesHandles ? item.header : item)
@@ -283,37 +307,61 @@ async function deleteReservedSession(deps, { sessionRoot, sessionId }, ownership
     return failure('lifecycle-unavailable', '宿主未能完整摘载该会话，未删除任何内容。')
   }
 
+  let fallbackLocation
   // inspect() waits for the persistence backend's asynchronous retirement
   // drain. A never-materialized blank session is already fully removed here.
   try {
     // The handle API owns the cross-process writer lease until removal finishes.
     // Opening happens only after the live Agent has drained and released its handle.
     const inspected = usesHandles
-      ? { meta: (ownership.handle = await deps.sessionPersistence.open(sessionId, 'write')).header }
+      ? { meta: (ownership.handle = await openWriteWithRetry(deps, sessionId)).header }
       : await deps.sessionPersistence.inspect(sessionId)
     if (!sameHeader(header, inspected.meta)) {
       return failure('unsafe-location', '会话在摘载期间发生了身份变化，未删除任何文件。')
     }
     header = inspected.meta
   } catch (error) {
-    const stillStored = (await storedHeaders()).some(item => item.id === sessionId)
-    if (!stillStored && deps.sessions.get(sessionId) === undefined && deps.agents.get(sessionId) === undefined) {
-      if (usesHandles && await deps.sessionPersistence.stat(sessionId) === undefined) {
-        return { ok: true, value: { deleted: true } }
-      }
-      const missingPaths = usesHandles ? undefined : locationPaths(sessionRoot, deps.sessionPersistence.locate(header))
-      if (missingPaths !== undefined && !await pathExists(missingPaths.sessionDirectory)) {
-        return { ok: true, value: { deleted: true } }
-      }
-      return failure('storage-state-unknown', 'DSH 已摘载会话，但无法确认其存储是否已删除。')
+    if (usesHandles && isOwnedError(error)) {
+      return failure('session-busy', '该会话正被其他进程或句柄占用，未删除任何文件。')
     }
-    return failure('storage-state-unknown', '无法确认会话存储状态，未继续删除。')
+    // 旧代际会话迁移被拒或正文损坏时，直接通过 stat() 校验 header 并定位物理文件删除
+    if (usesHandles && isFallbackDeletableError(error)
+      && deps.sessions.get(sessionId) === undefined && deps.agents.get(sessionId) === undefined) {
+      const snapshot = await deps.sessionPersistence.stat(sessionId).catch(() => undefined)
+      if (snapshot === undefined) {
+        return { ok: true, value: { deleted: true } }
+      }
+      if (snapshot.location?.kind === 'jsonl' && typeof snapshot.location.path === 'string') {
+        if (!sameHeader(header, snapshot.header)) {
+          return failure('unsafe-location', '会话在摘载期间发生了身份变化，未删除任何文件。')
+        }
+        header = snapshot.header
+        fallbackLocation = snapshot.location
+      }
+    }
+    if (fallbackLocation === undefined) {
+      const stillStored = (await storedHeaders()).some(item => item.id === sessionId)
+      if (!stillStored && deps.sessions.get(sessionId) === undefined && deps.agents.get(sessionId) === undefined) {
+        if (usesHandles && await deps.sessionPersistence.stat(sessionId) === undefined) {
+          return { ok: true, value: { deleted: true } }
+        }
+        const missingPaths = usesHandles ? undefined : locationPaths(sessionRoot, deps.sessionPersistence.locate(header))
+        if (missingPaths !== undefined && !await pathExists(missingPaths.sessionDirectory)) {
+          return { ok: true, value: { deleted: true } }
+        }
+        return failure('storage-state-unknown', 'DSH 已摘载会话，但无法确认其存储是否已删除。')
+      }
+      const detail = error instanceof Error && error.message ? `（${error.name}: ${error.message}）` : ''
+      return failure('storage-state-unknown', `无法确认会话存储状态，未继续删除。${detail}`)
+    }
   }
 
-  const location = usesHandles
+  const location = fallbackLocation ?? (usesHandles
     ? { kind: 'jsonl', path: await deps.sessionPersistence.resolveCurrentLog(sessionId) }
-    : deps.sessionPersistence.locate(header)
-  const raw = usesHandles ? { meta: ownership.handle.header } : await deps.sessionPersistence.readRaw(sessionId)
+    : deps.sessionPersistence.locate(header))
+  const raw = usesHandles
+    ? { meta: ownership.handle?.header ?? header }
+    : await deps.sessionPersistence.readRaw(sessionId)
   const paths = locationPaths(sessionRoot, location)
   if (paths === undefined || raw === undefined || !sameHeader(header, raw.meta)) {
     return failure('unsafe-location', '无法验证该会话的独立 JSONL 存储位置。')
