@@ -234,8 +234,11 @@ const pathExists = async (path) => {
  */
 export async function deleteSessionSafely(deps, { sessionRoot, sessionId }) {
   const persistence = deps.sessionPersistence
+  // 0.3.0+ JsonlSessionPersistence 不再覆写实例 name，按类型与句柄能力探测
+  const isJsonlBackend = persistence.constructor?.name === 'JsonlSessionPersistence'
+    || typeof persistence.hasStoredJsonl === 'function'
   const usesHandles = persistence.supportsRawArtifacts === undefined
-    && persistence.name === 'session-persistence-jsonl'
+    && isJsonlBackend
     && typeof persistence.open === 'function'
     && typeof persistence.stat === 'function'
     && typeof persistence.resolveCurrentLog === 'function'
@@ -416,7 +419,7 @@ export function createDeleteRequestHandler({ deleteSession }) {
     }
     if (
       typeof host !== 'string'
-      || origin !== `http://${host}`
+      || (origin !== `http://${host}` && origin !== `https://${host}`)
       || confirmation !== 'delete-session'
     ) {
       sendJson(res, 403, failure('forbidden', '删除请求未通过同源与确认校验。'))
